@@ -1,19 +1,12 @@
-"""Build a tagged SQLite / Cloudflare D1-ready MedMCQA question database for Medretica.
+"""Build a Phase-1 refined, tagged SQLite / Cloudflare D1-ready MedMCQA DB for Medretica.
 
-Supports Hugging Face Parquet files, local CSV/JSONL files, or direct download from
-`openlifescienceai/medmcqa` via `datasets`. Prints aggregate stats only (never raw
-question text) so logs stay safe in public CI workflows.
+Uses a two-pass canonical deduplication pipeline:
+  Pass 1: Normalize, clean HTML, verify inline answer keys, compute stem+options `dedup_key`,
+          and select the highest-quality canonical winner for each duplicate cluster.
+  Pass 2: Write canonical winners first (so `canonical_of` FK always resolves), insert tags,
+          and emit Medretica-ready exports (with pure single-best-answer drafts separated).
 
-Examples:
-  # 1) Build from Hugging Face directly (validation/NEET-PG split only)
-  python3 medretica_db/build_db.py --hf-download --splits validation --out-db out/medmcqa.db --export-dir out/medretica_export
-
-  # 2) Build from local parquet files (validation + train)
-  python3 medretica_db/build_db.py --val-file data/validation.parquet --train-file data/train.parquet \
-      --out-db out/medmcqa.db --export-dir out/medretica_export
-
-  # 3) Build from legacy MedMCQA CSV/JSONL (auto-detects 1-indexed `cop`)
-  python3 medretica_db/build_db.py --val-file data/dev.json --out-db out/medmcqa.db
+Prints aggregate stats only (never raw question text) so logs stay safe in public CI.
 """
 from __future__ import annotations
 
@@ -25,7 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from tagging import normalize_text_for_hash, sha256_hex, tag_question
+from tagging import TaggedQuestion, sha256_hex, tag_question
 
 DATASET_ID = "medmcqa"
 DATASET_VERSION = "openlifescienceai/medmcqa@hf"
@@ -103,15 +96,26 @@ def detect_one_indexed_cop(sample_rows: list[dict[str, Any]]) -> bool:
             cops.add(int(val))
         except (ValueError, TypeError):
             continue
-    if 4 in cops and 0 not in cops:
-        return True
-    return False
+    return 4 in cops and 0 not in cops
 
 
 def sql_quote(val: str | None) -> str:
     if val is None:
         return "NULL"
     return "'" + val.replace("'", "''") + "'"
+
+
+def canonical_priority(tq: TaggedQuestion) -> tuple[int, int, int, int, int, int, str]:
+    """Higher tuple wins canonical status within a stem+options duplicate cluster."""
+    return (
+        1 if tq.is_clean else 0,
+        1 if tq.source_split == "validation" else 0,
+        1 if tq.choice_type == "single" else 0,
+        1 if tq.answer_verification == "inline_verified" else 0,
+        len(tq.explanation),
+        1 if tq.topic_raw else 0,
+        tq.source_row_id,
+    )
 
 
 def build_database(
@@ -127,41 +131,70 @@ def build_database(
     if out_db.exists():
         out_db.unlink()
 
-    conn = sqlite3.connect(out_db)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.executescript(schema_path.read_text(encoding="utf-8"))
-
-    # Buffer first 200 rows to auto-detect 0..3 vs 1..4 `cop` indexing
-    source_iter = iter(sources)
-    head: list[tuple[str, dict[str, Any]]] = []
-    for _ in range(200):
-        try:
-            head.append(next(source_iter))
-        except StopIteration:
+    raw_items: list[tuple[str, dict[str, Any]]] = []
+    seen_row_ids: set[str] = set()
+    for split, raw in sources:
+        if max_rows is not None and len(raw_items) >= max_rows:
             break
+        row_id = str(raw.get("id") or "").strip()
+        stem = str(raw.get("question") or "").strip()
+        if not row_id or not stem or row_id in seen_row_ids:
+            continue
+        seen_row_ids.add(row_id)
+        raw_items.append((split, raw))
 
     one_indexed = (
         force_one_indexed
         if force_one_indexed is not None
-        else detect_one_indexed_cop([r for _, r in head])
+        else detect_one_indexed_cop([r for _, r in raw_items[:200]])
     )
 
-    def all_rows() -> Iterator[tuple[str, dict[str, Any]]]:
-        yield from head
-        yield from source_iter
+    initial: list[tuple[str, dict[str, Any], TaggedQuestion]] = []
+    best_by_dedup: dict[str, tuple[tuple[int, int, int, int, int, int, str], str]] = {}
+
+    for split, raw in raw_items:
+        tq = tag_question(raw, split=split, one_indexed_cop=one_indexed, dataset_version=DATASET_VERSION)
+        initial.append((split, raw, tq))
+        score = canonical_priority(tq)
+        prev = best_by_dedup.get(tq.dedup_key)
+        if prev is None or score > prev[0]:
+            best_by_dedup[tq.dedup_key] = (score, tq.question_id)
+
+    winners: list[tuple[str, dict[str, Any], TaggedQuestion]] = []
+    duplicates: list[tuple[str, dict[str, Any], TaggedQuestion]] = []
+
+    for split, raw, tq in initial:
+        winner_qid = best_by_dedup[tq.dedup_key][1]
+        if tq.question_id == winner_qid:
+            winners.append((split, raw, tq))
+        else:
+            dup_tq = tag_question(
+                raw,
+                split=split,
+                one_indexed_cop=one_indexed,
+                canonical_of=winner_qid,
+                dataset_version=DATASET_VERSION,
+            )
+            duplicates.append((split, raw, dup_tq))
+
+    ordered_records = winners + duplicates
+
+    conn = sqlite3.connect(out_db)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.executescript(schema_path.read_text(encoding="utf-8"))
 
     tag_cache: dict[str, int] = {}
-    seen_row_ids: set[str] = set()
-    seen_stem_hashes: set[str] = set()
-
     stats: dict[str, Any] = {
-        "total_processed": 0,
+        "total_processed": len(raw_items),
         "inserted": 0,
         "clean_questions": 0,
+        "clean_single_choice": 0,
+        "clean_multi_choice": 0,
         "excluded_or_flagged": 0,
         "one_indexed_cop": one_indexed,
         "by_split": Counter(),
-        "by_subject": Counter(),
+        "by_answer_verification": Counter(),
+        "by_subject_clean_single": Counter(),
         "by_quality_flag": Counter(),
         "top_traps": Counter(),
     }
@@ -182,43 +215,19 @@ def build_database(
         return tag_id
 
     staging_jsonl_f = None
-    metadata_jsonl_f = None
+    metadata_single_jsonl_f = None
     d1_staging_sql_f = None
     if export_dir is not None:
         export_dir.mkdir(parents=True, exist_ok=True)
         staging_jsonl_f = (export_dir / "questions_staging.jsonl").open("w", encoding="utf-8")
-        metadata_jsonl_f = (export_dir / "medretica_metadata_bundle.jsonl").open("w", encoding="utf-8")
+        metadata_single_jsonl_f = (export_dir / "medretica_single_best_drafts.jsonl").open("w", encoding="utf-8")
         d1_staging_sql_f = (export_dir / "d1_staging_import.sql").open("w", encoding="utf-8")
-        d1_staging_sql_f.write("-- Auto-generated MedMCQA staging import for Medretica (ADR-145)\n")
+        d1_staging_sql_f.write("-- Auto-generated Phase-1 refined MedMCQA staging import for Medretica (ADR-145)\n")
 
     try:
         with conn:
-            for split, raw in all_rows():
-                if max_rows is not None and stats["total_processed"] >= max_rows:
-                    break
-                stats["total_processed"] += 1
-
-                row_id = str(raw.get("id") or "").strip()
-                stem = str(raw.get("question") or "").strip()
-                if not row_id or not stem or row_id in seen_row_ids:
-                    continue
-                seen_row_ids.add(row_id)
-
-                stem_sha = sha256_hex(normalize_text_for_hash(stem))
-                is_dup = stem_sha in seen_stem_hashes
-                seen_stem_hashes.add(stem_sha)
-
-                tagged = tag_question(
-                    raw,
-                    split=split,
-                    one_indexed_cop=one_indexed,
-                    is_duplicate_stem=is_dup,
-                    dataset_version=DATASET_VERSION,
-                )
-
-                # Canonical raw payload matching Medical_Learning_OS/scripts/load-dataset-staging.py
+            for split, raw, tagged in ordered_records:
                 canonical_payload = {k: raw.get(k) for k in RAW_FIELDS}
-                # Normalize cop in exported payload to 0-indexed integer when valid (matches map-dataset-concepts.js)
                 if tagged.answer_option_id is not None:
                     canonical_payload["cop"] = ("A", "B", "C", "D").index(tagged.answer_option_id)
                 payload_json = json.dumps(
@@ -239,10 +248,10 @@ def build_database(
                       question_id, question_version_id, source_dataset, source_version,
                       source_split, source_row_id, stem, options_json, answer_option_id,
                       choice_type, explanation, subject_raw, subject_normalized, topic_raw,
-                      stem_word_count, stem_sha256, payload_json, payload_sha256,
-                      is_clean, quality_flags_json, provenance_json, classification_json,
-                      intelligence_json, import_status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      stem_word_count, stem_sha256, dedup_key, canonical_of, answer_verification,
+                      payload_json, payload_sha256, is_clean, quality_flags_json,
+                      provenance_json, classification_json, intelligence_json, import_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tagged.question_id,
@@ -261,6 +270,9 @@ def build_database(
                         tagged.topic_raw,
                         tagged.stem_word_count,
                         tagged.stem_sha256,
+                        tagged.dedup_key,
+                        tagged.canonical_of,
+                        tagged.answer_verification,
                         payload_json,
                         payload_sha,
                         tagged.is_clean,
@@ -284,9 +296,14 @@ def build_database(
 
                 stats["inserted"] += 1
                 stats["by_split"][split] += 1
-                stats["by_subject"][tagged.subject_normalized] += 1
+                stats["by_answer_verification"][tagged.answer_verification] += 1
                 if tagged.is_clean:
                     stats["clean_questions"] += 1
+                    if tagged.choice_type == "single":
+                        stats["clean_single_choice"] += 1
+                        stats["by_subject_clean_single"][tagged.subject_normalized] += 1
+                    else:
+                        stats["clean_multi_choice"] += 1
                 else:
                     stats["excluded_or_flagged"] += 1
                 for fl in tagged.quality_flags:
@@ -294,7 +311,7 @@ def build_database(
                 for tr in tagged.intelligence.get("traps", []):
                     stats["top_traps"][tr] += 1
 
-                if staging_jsonl_f is not None:
+                if staging_jsonl_f is not None and tagged.is_clean:
                     staging_jsonl_f.write(
                         json.dumps(
                             {
@@ -309,8 +326,8 @@ def build_database(
                         + "\n"
                     )
 
-                if metadata_jsonl_f is not None and tagged.is_clean:
-                    metadata_jsonl_f.write(
+                if metadata_single_jsonl_f is not None and tagged.is_clean and tagged.choice_type == "single":
+                    metadata_single_jsonl_f.write(
                         json.dumps(
                             {
                                 "question_id": tagged.question_id,
@@ -320,6 +337,7 @@ def build_database(
                                 "options": tagged.options,
                                 "answer_option_id": tagged.answer_option_id,
                                 "explanation": tagged.explanation,
+                                "answer_verification": tagged.answer_verification,
                                 "provenance": tagged.provenance,
                                 "classification": tagged.classification,
                                 "intelligence": tagged.intelligence,
@@ -330,7 +348,7 @@ def build_database(
                         + "\n"
                     )
 
-                if d1_staging_sql_f is not None:
+                if d1_staging_sql_f is not None and tagged.is_clean:
                     d1_staging_sql_f.write(
                         "INSERT OR IGNORE INTO dataset_question_staging "
                         "(dataset_id, dataset_version, split, row_id, subject_label, topic_label, choice_type, payload, payload_sha256) "
@@ -342,22 +360,23 @@ def build_database(
     finally:
         if staging_jsonl_f:
             staging_jsonl_f.close()
-        if metadata_jsonl_f:
-            metadata_jsonl_f.close()
+        if metadata_single_jsonl_f:
+            metadata_single_jsonl_f.close()
         if d1_staging_sql_f:
             d1_staging_sql_f.close()
         conn.close()
 
     stats["unique_tags"] = len(tag_cache)
     stats["by_split"] = dict(stats["by_split"])
-    stats["by_subject"] = dict(stats["by_subject"].most_common())
+    stats["by_answer_verification"] = dict(stats["by_answer_verification"])
+    stats["by_subject_clean_single"] = dict(stats["by_subject_clean_single"].most_common())
     stats["by_quality_flag"] = dict(stats["by_quality_flag"].most_common())
     stats["top_traps"] = dict(stats["top_traps"].most_common())
     return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Medretica-compatible MedMCQA question & tag database.")
+    parser = argparse.ArgumentParser(description="Build Phase-1 refined Medretica MedMCQA question & tag database.")
     parser.add_argument("--hf-download", action="store_true", help="Download openlifescienceai/medmcqa from Hugging Face")
     parser.add_argument(
         "--splits",
@@ -404,7 +423,6 @@ def main() -> None:
         force_one_indexed=force_one,
         max_rows=args.max_rows,
     )
-    # Print aggregate counts only (never question prose)
     print(json.dumps(summary, indent=2))
 
 
