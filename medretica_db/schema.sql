@@ -1,5 +1,6 @@
--- MedMCQA -> Medretica Question & Tag Database Schema (SQLite 3.37+ / Cloudflare D1 STRICT)
--- Designed for easy import into Medical_Learning_OS (ADR-145 staging + ADR-160 catalog_questions
+-- MedMCQA -> Medretica Question & Tag Database Schema v2 (Phase 1 Precision Hygiene)
+-- SQLite 3.37+ / Cloudflare D1 STRICT compatible.
+-- Aligned with Medical_Learning_OS (ADR-145 staging + ADR-160 catalog_questions
 -- + content_library_question_metadata).
 
 PRAGMA foreign_keys = ON;
@@ -24,6 +25,11 @@ CREATE TABLE IF NOT EXISTS medmcqa_questions (
 
   stem_word_count INTEGER NOT NULL DEFAULT 0 CHECK (stem_word_count >= 0),
   stem_sha256 TEXT NOT NULL CHECK (length(stem_sha256) = 64),
+  dedup_key TEXT NOT NULL CHECK (length(dedup_key) = 64),
+  canonical_of TEXT REFERENCES medmcqa_questions (question_id),
+  answer_verification TEXT NOT NULL DEFAULT 'unverified'
+    CHECK (answer_verification IN ('unverified', 'inline_verified', 'inline_conflict', 'multi_answer_explanation')),
+
   payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
   payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64),
 
@@ -41,11 +47,13 @@ CREATE TABLE IF NOT EXISTS medmcqa_questions (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_subject_clean
-  ON medmcqa_questions (subject_normalized, is_clean);
+  ON medmcqa_questions (subject_normalized, is_clean, choice_type);
 CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_split_clean
-  ON medmcqa_questions (source_split, is_clean);
-CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_stem_sha
-  ON medmcqa_questions (stem_sha256);
+  ON medmcqa_questions (source_split, is_clean, choice_type);
+CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_dedup_key
+  ON medmcqa_questions (dedup_key);
+CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_verification
+  ON medmcqa_questions (answer_verification, is_clean);
 
 CREATE TABLE IF NOT EXISTS tags (
   tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,7 +88,7 @@ SELECT
   payload_sha256
 FROM medmcqa_questions;
 
--- View 2: Projects clean, labeled questions into Medretica catalog_questions + metadata draft shape
+-- View 2: All clean, deduplicated, conflict-free MBBS drafts (single + multi)
 CREATE VIEW IF NOT EXISTS v_medretica_clean_drafts AS
 SELECT
   q.question_id,
@@ -89,7 +97,9 @@ SELECT
   q.stem,
   q.options_json AS options,
   q.answer_option_id,
+  q.choice_type,
   q.explanation,
+  q.answer_verification,
   q.provenance_json AS provenance,
   q.classification_json AS classification,
   q.intelligence_json AS intelligence,
@@ -99,3 +109,9 @@ SELECT
 FROM medmcqa_questions q
 WHERE q.is_clean = 1
   AND q.answer_option_id IS NOT NULL;
+
+-- View 3: Pure Single-Best-Answer NEET PG / INI-CET clean drafts
+CREATE VIEW IF NOT EXISTS v_medretica_single_best_clean AS
+SELECT *
+FROM v_medretica_clean_drafts
+WHERE choice_type = 'single';
