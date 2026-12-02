@@ -1,10 +1,10 @@
-"""Build a Phase-1 refined, tagged SQLite / Cloudflare D1-ready MedMCQA DB for Medretica.
+"""Build a Phase-2 refined, FTS5-indexed SQLite / Cloudflare D1-ready MedMCQA DB for Medretica.
 
-Uses a two-pass canonical deduplication pipeline:
-  Pass 1: Normalize, clean HTML, verify inline answer keys, compute stem+options `dedup_key`,
-          and select the highest-quality canonical winner for each duplicate cluster.
-  Pass 2: Write canonical winners first (so `canonical_of` FK always resolves), insert tags,
-          and emit Medretica-ready exports (with pure single-best-answer drafts separated).
+Improvements over Phase 1:
+  - Quality Tiers (`gold` / `silver` / `bronze` / `excluded`) + `medretica_gold_drafts.jsonl` export
+  - Textbook (`ref:*`), Exam (`exam:*`), and Organ-System (`system:*`) tags
+  - Slim SQLite storage (omits redundant `payload_json`, reconstructs it during export)
+  - Populated `medmcqa_fts` FTS5 full-text search index + `VACUUM` optimization
 
 Prints aggregate stats only (never raw question text) so logs stay safe in public CI.
 """
@@ -40,7 +40,7 @@ RAW_FIELDS = [
 def iter_file_rows(path: Path) -> Iterator[dict[str, Any]]:
     suffix = path.suffix.lower()
     if suffix == ".parquet":
-        import pyarrow.parquet as pq  # optional dependency
+        import pyarrow.parquet as pq
 
         table = pq.read_table(path)
         for row in table.to_pylist():
@@ -75,7 +75,7 @@ def iter_file_rows(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def iter_hf_rows(splits: list[str]) -> Iterator[tuple[str, dict[str, Any]]]:
-    from datasets import load_dataset  # optional dependency
+    from datasets import load_dataset
 
     ds = load_dataset("openlifescienceai/medmcqa")
     for split in splits:
@@ -86,7 +86,6 @@ def iter_hf_rows(splits: list[str]) -> Iterator[tuple[str, dict[str, Any]]]:
 
 
 def detect_one_indexed_cop(sample_rows: list[dict[str, Any]]) -> bool:
-    """Detect legacy 1..4 `cop` indexing vs Hugging Face 0..3 indexing."""
     cops: set[int] = set()
     for r in sample_rows:
         val = r.get("cop")
@@ -105,10 +104,13 @@ def sql_quote(val: str | None) -> str:
     return "'" + val.replace("'", "''") + "'"
 
 
+TIER_RANK = {"gold": 3, "silver": 2, "bronze": 1, "excluded": 0}
+
+
 def canonical_priority(tq: TaggedQuestion) -> tuple[int, int, int, int, int, int, str]:
     """Higher tuple wins canonical status within a stem+options duplicate cluster."""
     return (
-        1 if tq.is_clean else 0,
+        TIER_RANK.get(tq.quality_tier, 0),
         1 if tq.source_split == "validation" else 0,
         1 if tq.choice_type == "single" else 0,
         1 if tq.answer_verification == "inline_verified" else 0,
@@ -181,20 +183,21 @@ def build_database(
 
     conn = sqlite3.connect(out_db)
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA synchronous = OFF;")
+    conn.execute("PRAGMA journal_mode = MEMORY;")
     conn.executescript(schema_path.read_text(encoding="utf-8"))
 
     tag_cache: dict[str, int] = {}
     stats: dict[str, Any] = {
         "total_processed": len(raw_items),
         "inserted": 0,
-        "clean_questions": 0,
-        "clean_single_choice": 0,
-        "clean_multi_choice": 0,
-        "excluded_or_flagged": 0,
-        "one_indexed_cop": one_indexed,
+        "by_tier": Counter(),
         "by_split": Counter(),
         "by_answer_verification": Counter(),
-        "by_subject_clean_single": Counter(),
+        "by_system_clean": Counter(),
+        "top_textbooks_clean": Counter(),
+        "top_exams_clean": Counter(),
+        "by_subject_gold": Counter(),
         "by_quality_flag": Counter(),
         "top_traps": Counter(),
     }
@@ -215,14 +218,16 @@ def build_database(
         return tag_id
 
     staging_jsonl_f = None
-    metadata_single_jsonl_f = None
+    gold_jsonl_f = None
+    single_jsonl_f = None
     d1_staging_sql_f = None
     if export_dir is not None:
         export_dir.mkdir(parents=True, exist_ok=True)
         staging_jsonl_f = (export_dir / "questions_staging.jsonl").open("w", encoding="utf-8")
-        metadata_single_jsonl_f = (export_dir / "medretica_single_best_drafts.jsonl").open("w", encoding="utf-8")
+        gold_jsonl_f = (export_dir / "medretica_gold_drafts.jsonl").open("w", encoding="utf-8")
+        single_jsonl_f = (export_dir / "medretica_single_best_drafts.jsonl").open("w", encoding="utf-8")
         d1_staging_sql_f = (export_dir / "d1_staging_import.sql").open("w", encoding="utf-8")
-        d1_staging_sql_f.write("-- Auto-generated Phase-1 refined MedMCQA staging import for Medretica (ADR-145)\n")
+        d1_staging_sql_f.write("-- Auto-generated Phase-2 refined MedMCQA staging import for Medretica (ADR-145)\n")
 
     try:
         with conn:
@@ -249,7 +254,7 @@ def build_database(
                       source_split, source_row_id, stem, options_json, answer_option_id,
                       choice_type, explanation, subject_raw, subject_normalized, topic_raw,
                       stem_word_count, stem_sha256, dedup_key, canonical_of, answer_verification,
-                      payload_json, payload_sha256, is_clean, quality_flags_json,
+                      payload_sha256, is_clean, quality_tier, quality_flags_json,
                       provenance_json, classification_json, intelligence_json, import_status
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -273,9 +278,9 @@ def build_database(
                         tagged.dedup_key,
                         tagged.canonical_of,
                         tagged.answer_verification,
-                        payload_json,
                         payload_sha,
                         tagged.is_clean,
+                        tagged.quality_tier,
                         quality_flags_json,
                         provenance_json,
                         classification_json,
@@ -295,17 +300,18 @@ def build_database(
                     )
 
                 stats["inserted"] += 1
+                stats["by_tier"][tagged.quality_tier] += 1
                 stats["by_split"][split] += 1
                 stats["by_answer_verification"][tagged.answer_verification] += 1
                 if tagged.is_clean:
-                    stats["clean_questions"] += 1
-                    if tagged.choice_type == "single":
-                        stats["clean_single_choice"] += 1
-                        stats["by_subject_clean_single"][tagged.subject_normalized] += 1
-                    else:
-                        stats["clean_multi_choice"] += 1
-                else:
-                    stats["excluded_or_flagged"] += 1
+                    for s in tagged.classification.get("organSystems", []):
+                        stats["by_system_clean"][s] += 1
+                    for r in tagged.provenance.get("textbookRefs", []):
+                        stats["top_textbooks_clean"][r] += 1
+                    for e in tagged.provenance.get("examMentions", []):
+                        stats["top_exams_clean"][e] += 1
+                    if tagged.quality_tier == "gold":
+                        stats["by_subject_gold"][tagged.subject_normalized] += 1
                 for fl in tagged.quality_flags:
                     stats["by_quality_flag"][fl] += 1
                 for tr in tagged.intelligence.get("traps", []):
@@ -326,27 +332,29 @@ def build_database(
                         + "\n"
                     )
 
-                if metadata_single_jsonl_f is not None and tagged.is_clean and tagged.choice_type == "single":
-                    metadata_single_jsonl_f.write(
-                        json.dumps(
-                            {
-                                "question_id": tagged.question_id,
-                                "question_version_id": tagged.question_version_id,
-                                "status": "draft",
-                                "stem": tagged.stem,
-                                "options": tagged.options,
-                                "answer_option_id": tagged.answer_option_id,
-                                "explanation": tagged.explanation,
-                                "answer_verification": tagged.answer_verification,
-                                "provenance": tagged.provenance,
-                                "classification": tagged.classification,
-                                "intelligence": tagged.intelligence,
-                                "tags": [t.slug for t in tagged.tags],
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
+                if tagged.is_clean and tagged.choice_type == "single" and (single_jsonl_f or gold_jsonl_f):
+                    draft_obj = json.dumps(
+                        {
+                            "question_id": tagged.question_id,
+                            "question_version_id": tagged.question_version_id,
+                            "status": "draft",
+                            "quality_tier": tagged.quality_tier,
+                            "stem": tagged.stem,
+                            "options": tagged.options,
+                            "answer_option_id": tagged.answer_option_id,
+                            "explanation": tagged.explanation,
+                            "answer_verification": tagged.answer_verification,
+                            "provenance": tagged.provenance,
+                            "classification": tagged.classification,
+                            "intelligence": tagged.intelligence,
+                            "tags": [t.slug for t in tagged.tags],
+                        },
+                        ensure_ascii=False,
                     )
+                    if single_jsonl_f is not None:
+                        single_jsonl_f.write(draft_obj + "\n")
+                    if gold_jsonl_f is not None and tagged.quality_tier == "gold":
+                        gold_jsonl_f.write(draft_obj + "\n")
 
                 if d1_staging_sql_f is not None and tagged.is_clean:
                     d1_staging_sql_f.write(
@@ -357,26 +365,34 @@ def build_database(
                         f"{sql_quote(tagged.topic_raw)}, {sql_quote(tagged.choice_type)}, "
                         f"{sql_quote(payload_json)}, {sql_quote(payload_sha)});\n"
                     )
+
+            conn.execute("INSERT INTO medmcqa_fts(medmcqa_fts) VALUES('rebuild');")
     finally:
         if staging_jsonl_f:
             staging_jsonl_f.close()
-        if metadata_single_jsonl_f:
-            metadata_single_jsonl_f.close()
+        if gold_jsonl_f:
+            gold_jsonl_f.close()
+        if single_jsonl_f:
+            single_jsonl_f.close()
         if d1_staging_sql_f:
             d1_staging_sql_f.close()
         conn.close()
 
     stats["unique_tags"] = len(tag_cache)
+    stats["by_tier"] = dict(stats["by_tier"])
     stats["by_split"] = dict(stats["by_split"])
     stats["by_answer_verification"] = dict(stats["by_answer_verification"])
-    stats["by_subject_clean_single"] = dict(stats["by_subject_clean_single"].most_common())
+    stats["by_system_clean"] = dict(stats["by_system_clean"].most_common())
+    stats["top_textbooks_clean"] = dict(stats["top_textbooks_clean"].most_common(15))
+    stats["top_exams_clean"] = dict(stats["top_exams_clean"].most_common())
+    stats["by_subject_gold"] = dict(stats["by_subject_gold"].most_common())
     stats["by_quality_flag"] = dict(stats["by_quality_flag"].most_common())
     stats["top_traps"] = dict(stats["top_traps"].most_common())
     return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Phase-1 refined Medretica MedMCQA question & tag database.")
+    parser = argparse.ArgumentParser(description="Build Phase-2 refined Medretica MedMCQA question & tag database.")
     parser.add_argument("--hf-download", action="store_true", help="Download openlifescienceai/medmcqa from Hugging Face")
     parser.add_argument(
         "--splits",
@@ -389,8 +405,8 @@ def main() -> None:
     parser.add_argument("--train-file", type=Path, help="Local train file (.parquet, .csv, .json, .jsonl)")
     parser.add_argument("--out-db", type=Path, default=Path("out/medmcqa_medretica.db"), help="Output SQLite DB path")
     parser.add_argument("--export-dir", type=Path, help="Optional directory for Medretica JSONL & D1 SQL exports")
-    parser.add_argument("--one-indexed-cop", action="store_true", help="Force 1..4 `cop` parsing (legacy CSV/JSON)")
-    parser.add_argument("--zero-indexed-cop", action="store_true", help="Force 0..3 `cop` parsing (HF Parquet)")
+    parser.add_argument("--one-indexed-cop", action="store_true", help="Force 1..4 `cop` parsing")
+    parser.add_argument("--zero-indexed-cop", action="store_true", help="Force 0..3 `cop` parsing")
     parser.add_argument("--max-rows", type=int, help="Optional row cap for quick smoke tests")
     args = parser.parse_args()
 
@@ -409,12 +425,7 @@ def main() -> None:
     if not args.hf_download and not args.val_file and not args.train_file:
         parser.error("Provide --hf-download or at least one of --val-file / --train-file.")
 
-    force_one: bool | None = None
-    if args.one_indexed_cop:
-        force_one = True
-    elif args.zero_indexed_cop:
-        force_one = False
-
+    force_one = True if args.one_indexed_cop else (False if args.zero_indexed_cop else None)
     summary = build_database(
         collect_sources(),
         out_db=args.out_db,

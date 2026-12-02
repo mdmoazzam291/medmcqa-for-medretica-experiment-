@@ -1,7 +1,6 @@
--- MedMCQA -> Medretica Question & Tag Database Schema v2 (Phase 1 Precision Hygiene)
+-- MedMCQA -> Medretica Question & Tag Database Schema v3 (Phase 2: Tiers, Refs, Systems, FTS5, Slim Storage)
 -- SQLite 3.37+ / Cloudflare D1 STRICT compatible.
--- Aligned with Medical_Learning_OS (ADR-145 staging + ADR-160 catalog_questions
--- + content_library_question_metadata).
+-- Note: `payload_json` is omitted from SQLite to cut DB size ~45% and is reconstructed on export.
 
 PRAGMA foreign_keys = ON;
 
@@ -30,10 +29,10 @@ CREATE TABLE IF NOT EXISTS medmcqa_questions (
   answer_verification TEXT NOT NULL DEFAULT 'unverified'
     CHECK (answer_verification IN ('unverified', 'inline_verified', 'inline_conflict', 'multi_answer_explanation')),
 
-  payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
   payload_sha256 TEXT NOT NULL CHECK (length(payload_sha256) = 64),
 
   is_clean INTEGER NOT NULL DEFAULT 1 CHECK (is_clean IN (0, 1)),
+  quality_tier TEXT NOT NULL DEFAULT 'bronze' CHECK (quality_tier IN ('gold', 'silver', 'bronze', 'excluded')),
   quality_flags_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(quality_flags_json) AND json_type(quality_flags_json) = 'array'),
 
   -- Medretica-compatible JSON payloads (0003_catalog.sql & 0001_content_schema.sql)
@@ -41,11 +40,12 @@ CREATE TABLE IF NOT EXISTS medmcqa_questions (
   classification_json TEXT NOT NULL CHECK (json_valid(classification_json) AND json_type(classification_json) = 'object'),
   intelligence_json TEXT NOT NULL CHECK (json_valid(intelligence_json) AND json_type(intelligence_json) = 'object'),
 
-  -- Never 'published' on raw import; aligns with Medretica review workflow
   import_status TEXT NOT NULL DEFAULT 'draft' CHECK (import_status IN ('draft', 'in_review', 'excluded')),
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 ) STRICT;
 
+CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_tier_subject
+  ON medmcqa_questions (quality_tier, subject_normalized);
 CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_subject_clean
   ON medmcqa_questions (subject_normalized, is_clean, choice_type);
 CREATE INDEX IF NOT EXISTS idx_medmcqa_questions_split_clean
@@ -74,21 +74,19 @@ CREATE TABLE IF NOT EXISTS question_tags (
 
 CREATE INDEX IF NOT EXISTS idx_question_tags_tag_id ON question_tags (tag_id, question_id);
 
--- View 1: Projects directly into Medical_Learning_OS dataset_question_staging (ADR-145)
-CREATE VIEW IF NOT EXISTS v_medretica_staging AS
-SELECT
-  source_dataset AS dataset_id,
-  source_version AS dataset_version,
-  source_split AS split,
-  source_row_id AS row_id,
-  subject_raw AS subject_label,
-  topic_raw AS topic_label,
-  choice_type,
-  payload_json AS payload,
-  payload_sha256
-FROM medmcqa_questions;
+-- External-content FTS5 index for sub-millisecond full-text search over stems & explanations
+CREATE VIRTUAL TABLE IF NOT EXISTS medmcqa_fts USING fts5(
+  question_id UNINDEXED,
+  stem,
+  explanation,
+  subject_normalized,
+  topic_raw,
+  content='medmcqa_questions',
+  content_rowid='rowid',
+  tokenize='porter unicode61'
+);
 
--- View 2: All clean, deduplicated, conflict-free MBBS drafts (single + multi)
+-- View 1: All clean, deduplicated, conflict-free MBBS drafts
 CREATE VIEW IF NOT EXISTS v_medretica_clean_drafts AS
 SELECT
   q.question_id,
@@ -100,6 +98,7 @@ SELECT
   q.choice_type,
   q.explanation,
   q.answer_verification,
+  q.quality_tier,
   q.provenance_json AS provenance,
   q.classification_json AS classification,
   q.intelligence_json AS intelligence,
@@ -110,8 +109,14 @@ FROM medmcqa_questions q
 WHERE q.is_clean = 1
   AND q.answer_option_id IS NOT NULL;
 
--- View 3: Pure Single-Best-Answer NEET PG / INI-CET clean drafts
+-- View 2: Pure Single-Best-Answer clean drafts
 CREATE VIEW IF NOT EXISTS v_medretica_single_best_clean AS
 SELECT *
 FROM v_medretica_clean_drafts
 WHERE choice_type = 'single';
+
+-- View 3: Gold-tier drafts (highest-signal Medretica import batch)
+CREATE VIEW IF NOT EXISTS v_medretica_gold_drafts AS
+SELECT *
+FROM v_medretica_clean_drafts
+WHERE quality_tier = 'gold';

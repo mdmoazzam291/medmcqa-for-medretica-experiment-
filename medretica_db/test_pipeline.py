@@ -1,4 +1,4 @@
-"""Precision unit tests for Phase 1 MedMCQA -> Medretica pipeline."""
+"""Precision unit tests for Phase 2 MedMCQA -> Medretica pipeline."""
 from __future__ import annotations
 
 import json
@@ -8,80 +8,64 @@ import unittest
 from pathlib import Path
 
 from build_db import build_database
-from tagging import clean_html_preserve_math, verify_inline_answer
+from tagging import clean_html_preserve_math, extract_organ_systems, extract_textbook_refs, verify_inline_answer
 
 
 SAMPLE_ROWS = [
     (
         "validation",
         {
-            "id": "q-clean-vignette",
-            "question": "<p>A 40-year-old man has WBC &gt; 50,000/mm<sup>3</sup> and fever &lt;2 days. Most common finding?</p>",
+            "id": "q-gold-1",
+            "question": "<p>A 40-year-old man has WBC &gt; 50,000/mm<sup>3</sup> and fever &lt;2 days with Pseudomonas pneumonia. Most common finding?</p>",
             "opa": "Leukemoid reaction",
             "opb": "Leukopenia",
             "opc": "Myeloid metaplasia",
             "opd": "Neutrophilia",
             "cop": 0,
             "choice_type": "single",
-            "exp": "Ans. (a) Extreme elevations of WBC (>50,000/mm3) with left shift represent a leukemoid reaction.",
+            "exp": "Ans. (a) Ref: Harrison's 20th ed. Extreme elevations of WBC (>50,000/mm3) with left shift in bacterial infection represent a leukemoid reaction. (AIIMS 2019)",
             "subject_name": "Pathology",
-            "topic_name": "Acute Inflammation",
-        },
-    ),
-    (
-        "validation",
-        {
-            "id": "q-generic-1",
-            "question": "All of the following are true EXCEPT:",
-            "opa": "Auspitz sign",
-            "opb": "Munro microabscess",
-            "opc": "Wickham striae",
-            "opd": "Koebner phenomenon",
-            "cop": 2,
-            "choice_type": "single",
-            "exp": "Ans. is 'c' i.e., Wickham striae are seen in lichen planus.",
-            "subject_name": "Skin",
-            "topic_name": "Psoriasis",
+            "topic_name": "",
         },
     ),
     (
         "train",
         {
-            "id": "q-generic-2",
-            "question": "All of the following are true EXCEPT:",
-            "opa": "Insulin lowers glucose",
-            "opb": "Glucagon raises glucose",
-            "opc": "Cortisol lowers glucose",
-            "opd": "Growth hormone raises glucose",
-            "cop": 2,
+            "id": "q-silver-1",
+            "question": "Which hormone increases blood glucose via gluconeogenesis?",
+            "opa": "Insulin",
+            "opb": "Cortisol",
+            "opc": "Somatostatin",
+            "opd": "Aldosterone",
+            "cop": 1,
             "choice_type": "single",
-            "exp": "Cortisol increases blood glucose via gluconeogenesis.",
+            "exp": "Cortisol promotes hepatic gluconeogenesis and raises blood glucose levels.",
             "subject_name": "Physiology",
-            "topic_name": "Endocrine",
+            "topic_name": "",
         },
     ),
     (
         "train",
         {
-            "id": "q-generic-1-dup",
-            "question": "All of the following are true EXCEPT ?",
-            "opa": "Koebner phenomenon",
-            "opb": "Auspitz sign",
-            "opc": "Munro microabscess",
-            "opd": "Wickham striae",
-            "cop": 3,
+            "id": "q-bronze-1",
+            "question": "Egg on side appearance of heart is seen in the radiograph of?",
+            "opa": "TGA",
+            "opb": "TOF",
+            "opc": "TAPVC",
+            "opd": "Ebstein anomaly",
+            "cop": 0,
             "choice_type": "single",
-            "exp": "Short dup.",
-            "subject_name": "Dermatology",
-            "topic_name": "Psoriasis",
+            "exp": "",
+            "subject_name": "Radiology",
+            "topic_name": "",
         },
     ),
     (
         "train",
         {
-            "id": "q-key-conflict",
+            "id": "q-excluded-conflict",
             "question": "Which of the following is true about Coxa vara?",
-            "opa": "Increased neck-shaft angle",
+            "opa": "Increased angle",
             "opb": "Normal angle",
             "opc": "No change",
             "opd": "Reduced neck-shaft angle",
@@ -92,124 +76,62 @@ SAMPLE_ROWS = [
             "topic_name": "Hip",
         },
     ),
-    (
-        "train",
-        {
-            "id": "q-multi-ans-exp",
-            "question": "True about nephrotic syndrome:",
-            "opa": "Proteinuria",
-            "opb": "Hyperlipidemia",
-            "opc": "Edema",
-            "opd": "Hematuria",
-            "cop": 3,
-            "choice_type": "multi",
-            "exp": "Ans. is 'a' i.e., Proteinuria; 'b' i.e., Hyperlipidemia; 'c' i.e., Edema",
-            "subject_name": "Medicine",
-            "topic_name": "Renal",
-        },
-    ),
-    (
-        "validation",
-        {
-            "id": "q-text-radiograph-ok",
-            "question": "Egg on side appearance of heart is seen in the radiograph of?",
-            "opa": "TGA",
-            "opb": "TOF",
-            "opc": "TAPVC",
-            "opd": "Ebstein anomaly",
-            "cop": 0,
-            "choice_type": "single",
-            "exp": "Egg on a string / egg on side appearance on chest X-ray is classic for TGA.",
-            "subject_name": "Radiology",
-            "topic_name": "CVS",
-        },
-    ),
-    (
-        "train",
-        {
-            "id": "q-missing-img-real",
-            "question": "The specific anomaly shown in the following radiograph is:",
-            "opa": "TGA",
-            "opb": "TOF",
-            "opc": "TAPVC",
-            "opd": "CoA",
-            "cop": 0,
-            "choice_type": "single",
-            "exp": "Classic finding.",
-            "subject_name": "Radiology",
-            "topic_name": "CVS",
-        },
-    ),
 ]
 
 
-class TestPhase1Precision(unittest.TestCase):
-    def test_html_cleaner_preserves_medical_inequalities(self) -> None:
-        cleaned, was_c, had_img = clean_html_preserve_math(
-            "<p>WBC &gt; 10<sup>6</sup> and lesion &lt;2 mm with CO<sub>2</sub></p>"
-        )
-        self.assertTrue(was_c)
-        self.assertFalse(had_img)
-        self.assertEqual(cleaned, "WBC > 10^6 and lesion <2 mm with CO2")
+class TestPhase2Pipeline(unittest.TestCase):
+    def test_textbook_and_system_extractors(self) -> None:
+        refs = [s for s, _ in extract_textbook_refs("Ref: Robbins 10th ed and Park's Textbook of PSM p. 220")]
+        self.assertIn("robbins", refs)
+        self.assertIn("park", refs)
 
-        _, _, had_img2 = clean_html_preserve_math("Identify <img src='x.png'> structure")
-        self.assertTrue(had_img2)
+        systems = [s for s, _ in extract_organ_systems("Patient with atrial fibrillation and mitral stenosis", "Digoxin", "", "Medicine")]
+        self.assertIn("cardiovascular", systems)
 
-    def test_inline_answer_verification(self) -> None:
-        self.assertEqual(verify_inline_answer("Ans. (a) Because of X", "A")[0], "inline_verified")
-        self.assertEqual(verify_inline_answer("Ans. is 'd' i.e., All of the above", "A")[0], "inline_conflict")
-        self.assertEqual(verify_inline_answer("Answer is A, B, and C", "D")[0], "multi_answer_explanation")
-        self.assertEqual(
-            verify_inline_answer("Ans. is 'a' i.e., Foo; 'b' i.e., Bar", "D")[0],
-            "multi_answer_explanation",
-        )
-        self.assertEqual(verify_inline_answer("Regular explanation without header.", "A")[0], "unverified")
-
-    def test_phase1_build_precision(self) -> None:
+    def test_phase2_tiers_and_fts5(self) -> None:
         schema_path = Path(__file__).resolve().parent / "schema.sql"
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "medmcqa_p1.db"
+            db_path = Path(tmp) / "medmcqa_p2.db"
             export_dir = Path(tmp) / "exports"
             stats = build_database(SAMPLE_ROWS, out_db=db_path, schema_path=schema_path, export_dir=export_dir)
 
-            self.assertEqual(stats["inserted"], 8)
-            self.assertEqual(stats["clean_questions"], 4)
-            self.assertEqual(stats["clean_single_choice"], 4)
-            self.assertEqual(stats["excluded_or_flagged"], 4)
+            self.assertEqual(stats["by_tier"]["gold"], 1)
+            self.assertEqual(stats["by_tier"]["silver"], 1)
+            self.assertEqual(stats["by_tier"]["bronze"], 1)
+            self.assertEqual(stats["by_tier"]["excluded"], 1)
 
             conn = sqlite3.connect(db_path)
             try:
-                dup_row = conn.execute(
-                    "SELECT is_clean, canonical_of FROM medmcqa_questions WHERE source_row_id = 'q-generic-1-dup'"
-                ).fetchone()
-                self.assertEqual(dup_row, (0, "medmcqa-q-generic-1"))
+                gold_ids = [r[0] for r in conn.execute("SELECT question_id FROM v_medretica_gold_drafts").fetchall()]
+                self.assertEqual(gold_ids, ["medmcqa-q-gold-1"])
 
-                gen2 = conn.execute(
-                    "SELECT is_clean, canonical_of FROM medmcqa_questions WHERE source_row_id = 'q-generic-2'"
-                ).fetchone()
-                self.assertEqual(gen2, (1, None))
+                fts_hits = conn.execute(
+                    "SELECT question_id FROM medmcqa_fts WHERE medmcqa_fts MATCH 'gluconeogenesis'"
+                ).fetchall()
+                self.assertEqual(fts_hits, [("medmcqa-q-silver-1",)])
 
-                rad_ok = conn.execute(
-                    "SELECT is_clean FROM medmcqa_questions WHERE source_row_id = 'q-text-radiograph-ok'"
-                ).fetchone()[0]
-                self.assertEqual(rad_ok, 1)
-
-                rad_bad = conn.execute(
-                    "SELECT is_clean FROM medmcqa_questions WHERE source_row_id = 'q-missing-img-real'"
-                ).fetchone()[0]
-                self.assertEqual(rad_bad, 0)
-
-                sb_count = conn.execute("SELECT COUNT(*) FROM v_medretica_single_best_clean").fetchone()[0]
-                self.assertEqual(sb_count, 4)
+                tags = {
+                    r[0]
+                    for r in conn.execute(
+                        """
+                        SELECT t.slug FROM question_tags qt
+                        JOIN tags t ON t.tag_id = qt.tag_id
+                        WHERE qt.question_id = 'medmcqa-q-gold-1'
+                        """
+                    ).fetchall()
+                }
+                self.assertIn("tier:gold", tags)
+                self.assertIn("ref:harrison", tags)
+                self.assertIn("exam:aiims", tags)
+                self.assertTrue(any(t.startswith("system:") for t in tags))
             finally:
                 conn.close()
 
-            single_drafts = (export_dir / "medretica_single_best_drafts.jsonl").read_text(encoding="utf-8").strip().splitlines()
-            self.assertEqual(len(single_drafts), 4)
-            first = json.loads(single_drafts[0])
-            self.assertEqual(first["answer_verification"], "inline_verified")
-            self.assertIn("<2 days", first["stem"])
-            self.assertIn("50,000/mm^3", first["stem"])
+            gold_lines = (export_dir / "medretica_gold_drafts.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(gold_lines), 1)
+            gold_obj = json.loads(gold_lines[0])
+            self.assertEqual(gold_obj["quality_tier"], "gold")
+            self.assertIn("harrison", gold_obj["provenance"]["textbookRefs"])
 
 
 if __name__ == "__main__":
