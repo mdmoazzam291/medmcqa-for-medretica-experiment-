@@ -1,7 +1,7 @@
-"""Phase 1 high-precision cleaning, answer verification, deduplication, and tagging for MedMCQA.
+"""Phase 2 MedMCQA cleaner, answer verifier, quality tiering, textbook/exam & organ-system tagger.
 
-Produces normalized tags and Medretica-compatible `provenance`, `classification`,
-and `intelligence` JSON payloads without overwriting NMC CBME canonical topics.
+Produces normalized tags (`subject:*`, `source_split:*`, `source_topic:*`, `format:*`, `trap:*`,
+`trust:*`, `quality:*`, `tier:*`, `ref:*`, `exam:*`, `system:*`) and Medretica-compatible JSON.
 """
 from __future__ import annotations
 
@@ -53,7 +53,6 @@ SUBJECT_ALIASES: dict[str, str] = {
 EXCLUDED_SUBJECTS = {"dental", "unknown", ""}
 OPTION_IDS = ("A", "B", "C", "D")
 
-# Strict HTML tag whitelist so medical inequalities like "<2 mm" or "<10%" are NEVER touched
 _HTML_TAG_NAMES = (
     "p|br|div|span|b|i|u|strong|em|ul|ol|li|a|img|table|thead|tbody|tr|td|th|"
     "h[1-6]|sup|sub|font|hr|blockquote|pre|code|small|big|center|mark|del|ins"
@@ -77,8 +76,6 @@ RE_ALL_OR_NONE = re.compile(
     re.IGNORECASE,
 )
 
-# High-precision missing-image detector: requires a deictic visual reference (this/given/below/marked/arrow)
-# so text-only imaging questions like "Egg on side appearance is seen in the radiograph of?" are NOT falsely excluded.
 RE_MISSING_IMAGE = re.compile(
     r"\b("
     r"(?:shown|depicted|marked|indicated|highlighted|pointed|demonstrated|illustrated)\s+(?:in|by)\s+(?:the\s+)?(?:above\s+|below\s+|given\s+|following\s+|attached\s+|this\s+)?(?:image|figure|fig\.?|picture|photograph|photo|diagram|graph|ecg|ekg|x-?ray|radiograph|ct|mri|ultrasound|usg|slide|smear|histopathology|micrograph|specimen|instrument|arrow)"
@@ -112,7 +109,6 @@ RE_NUMERIC_CUTOFF = re.compile(
     re.IGNORECASE,
 )
 
-# Inline answer header patterns (checked only in the opening 140 chars of explanation for high precision)
 _OPT_TOKEN = r"(?:[\(\['\"]\s*[A-Da-d]\s*[\)\]'\"]|[A-Da-d](?=[\s.,;:)&]|$))"
 RE_INLINE_ANS_HEADER = re.compile(
     r"(?:^|[\n\r.;:\s])(?:ans(?:wer)?\.?\s*(?:is|=|:|-)?\s*(?:option\s*)?)"
@@ -124,6 +120,171 @@ RE_MULTI_IE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 RE_LETTER = re.compile(r"[A-Da-d]")
+
+TEXTBOOK_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("harrison", "Harrison's Medicine", re.compile(r"\bharrison(?:'s)?\b", re.I)),
+    ("robbins", "Robbins Pathology", re.compile(r"\brobbins\b", re.I)),
+    ("park", "Park's PSM", re.compile(r"\b(?:k\.?\s*)?park(?:'s)?\s*(?:textbook|psm|preventive|\d+(?:st|nd|rd|th)?\s*ed|/\s*\d+|p\.?\s*\d+|:|\b)", re.I)),
+    ("bailey", "Bailey & Love Surgery", re.compile(r"\bbailey\s*(?:&|and)?\s*love|\bbailey(?:'s)?\s*\d", re.I)),
+    ("sabiston", "Sabiston Surgery", re.compile(r"\bsabiston\b", re.I)),
+    ("ganong", "Ganong Physiology", re.compile(r"\bganong\b", re.I)),
+    ("guyton", "Guyton & Hall Physiology", re.compile(r"\bguyton\b", re.I)),
+    ("harper", "Harper Biochemistry", re.compile(r"\bharper(?:'s)?\b", re.I)),
+    ("katzung", "Katzung Pharmacology", re.compile(r"\bkatzung\b", re.I)),
+    ("kd_tripathi", "KD Tripathi Pharmacology", re.compile(r"\b(?:k\.?\s*d\.?\s*)?tripathi\b", re.I)),
+    ("goodman_gilman", "Goodman & Gilman", re.compile(r"\bgoodman\s*(?:&|and)\s*gilman\b", re.I)),
+    ("ananthanarayan", "Ananthanarayan Microbiology", re.compile(r"\bananthanarayan\b", re.I)),
+    ("ghai", "OP Ghai Pediatrics", re.compile(r"\b(?:o\.?\s*p\.?\s*)?ghai\b", re.I)),
+    ("nelson", "Nelson Pediatrics", re.compile(r"\bnelson(?:'s)?\s*(?:textbook|pediatrics|\d|p\.?|:|\b)", re.I)),
+    ("dutta", "DC Dutta OBG", re.compile(r"\b(?:d\.?\s*c\.?\s*)?dutta\b", re.I)),
+    ("williams", "Williams Obstetrics/Gynecology", re.compile(r"\bwilliams\s*(?:obstetrics|gynecology|gynaecology|\d)", re.I)),
+    ("dhingra", "PL Dhingra ENT", re.compile(r"\bdhingra\b", re.I)),
+    ("parsons", "Parsons Ophthalmology", re.compile(r"\bparsons(?:'s)?\b", re.I)),
+    ("khurana", "AK Khurana Ophthalmology", re.compile(r"\bkhurana\b", re.I)),
+    ("bd_chaurasia", "BD Chaurasia Anatomy", re.compile(r"\bb\.?\s*d\.?\s*chaurasia\b|\bchaurasia\b", re.I)),
+    ("grays", "Gray's Anatomy", re.compile(r"\bgray(?:'s)?\s*anatomy\b", re.I)),
+    ("reddy", "Narayan Reddy Forensic", re.compile(r"\b(?:narayan\s*)?reddy(?:'s)?\b", re.I)),
+    ("apley", "Apley's Orthopedics", re.compile(r"\bapley(?:'s)?\b", re.I)),
+    ("maheshwari", "Maheshwari Orthopedics", re.compile(r"\bmaheshwari\b", re.I)),
+    ("neena_khanna", "Neena Khanna Dermatology", re.compile(r"\bneena\s*khanna\b", re.I)),
+    ("kaplan_sadock", "Kaplan & Sadock Psychiatry", re.compile(r"\bkaplan\s*(?:&|and)\s*sadock\b", re.I)),
+    ("miller", "Miller's Anesthesia", re.compile(r"\bmiller(?:'s)?\s*(?:anesthesia|anaesthesia|\d)", re.I)),
+]
+
+EXAM_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("aiims", "AIIMS PG", re.compile(r"\bAIIMS\b", re.I)),
+    ("neet_pg", "NEET PG", re.compile(r"\bNEET[\s-]*PG\b|\bNEET\s*20\d{2}\b", re.I)),
+    ("inicet", "INI-CET", re.compile(r"\bINI[\s-]*CET\b", re.I)),
+    ("pgi", "PGI Chandigarh", re.compile(r"\bPGI\b", re.I)),
+    ("jipmer", "JIPMER", re.compile(r"\bJIPMER\b", re.I)),
+    ("fmge", "FMGE", re.compile(r"\bFMGE\b", re.I)),
+    ("dnb", "DNB", re.compile(r"\bDNB\b", re.I)),
+    ("usmle", "USMLE", re.compile(r"\bUSMLE\b", re.I)),
+]
+
+SYSTEM_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    (
+        "cardiovascular",
+        "Cardiovascular",
+        re.compile(
+            r"\b(myocard\w*|pericard\w*|endocard\w*|coronary|arrhythmi\w*|bradycardi\w*|tachycardi\w*|"
+            r"atrial\s+fibrillation|ventricular|aort\w*|mitral|tricuspid|hypertension|heart\s+failure|"
+            r"angina|infarction|ecg|ekg|murmur|cardiomyopath\w*|rheumatic\s+heart|fallot|coarctation|"
+            r"vasculitis|aneurysm|atherosclero\w*|statin|beta[- ]blocker|ace\s+inhibitor|digoxin)\b",
+            re.I,
+        ),
+    ),
+    (
+        "respiratory",
+        "Respiratory",
+        re.compile(
+            r"\b(pulmonary|pneumoni\w*|asthma|copd|bronch\w*|pleur\w*|pneumothorax|emphysema|"
+            r"tuberculosis|alveol\w*|trachea\w*|dyspnea|dyspnoea|hemoptysis|haemoptysis|spirometry|"
+            r"ards|sarcoidosis|silicosis|asbestosis|mesothelioma|surfactant|lung\s+cancer)\b",
+            re.I,
+        ),
+    ),
+    (
+        "cns_neuro",
+        "CNS & Neurology",
+        re.compile(
+            r"\b(cerebr\w*|cerebell\w*|brainstem|medulla|pons|midbrain|spinal\s+cord|mening\w*|"
+            r"seizure|epilep\w*|stroke|hemipleg\w*|parkinson\w*|alzheimer\w*|dementia|myasthenia|"
+            r"guillain|multiple\s+sclerosis|cranial\s+nerve|trigeminal|facial\s+nerve|vagus|"
+            r"neuropath\w*|hydrocephalus|glioma|schizophrenia|depression|bipolar|antipsychotic|ssri)\b",
+            re.I,
+        ),
+    ),
+    (
+        "gastrointestinal",
+        "GI & Hepatobiliary",
+        re.compile(
+            r"\b(esophag\w*|oesophag\w*|gastric|stomach|peptic\s+ulcer|duoden\w*|jejun\w*|ileum|colon\w*|"
+            r"rectal|rectum|appendi\w*|hepat\w*|cirrhosis|jaundice|bilirubin|gallbladder|cholecyst\w*|"
+            r"biliary|pancrea\w*|celiac|coeliac|crohn|ulcerative\s+colitis|hernia|peritonitis|ascites|portal\s+hypertension)\b",
+            re.I,
+        ),
+    ),
+    (
+        "renal_urology",
+        "Renal & Urology",
+        re.compile(
+            r"\b(renal|kidney|nephro\w*|glomerul\w*|tubul\w*|ureter\w*|bladder|urethr\w*|prostat\w*|"
+            r"hematuria|haematuria|proteinuria|dialysis|azotemia|uremia|diuretic|furosemide|thiazide|"
+            r"urolithiasis|hydronephrosis|polycystic\s+kidney|acidosis|alkalosis)\b",
+            re.I,
+        ),
+    ),
+    (
+        "endocrine_metabolic",
+        "Endocrine & Metabolic",
+        re.compile(
+            r"\b(thyroid\w*|parathyroid|pituitary|adrenal|cushing|addison|pheochromocytoma|diabetes\s+mellitus|"
+            r"insulin|glucagon|ketoacidosis|acromegaly|prolactinoma|cortisol|aldosterone|hypercalcemia|"
+            r"hypocalcemia|vitamin\s+[a-ek]|scurvy|rickets|pellagra|beriberi|glycolysis|krebs|urea\s+cycle)\b",
+            re.I,
+        ),
+    ),
+    (
+        "hematology_oncology",
+        "Hematology & Oncology",
+        re.compile(
+            r"\b(anemia|anaemia|thalassemia|sickle\s+cell|leukemia|leukaemia|lymphoma|hodgkin|myeloma|"
+            r"platelet|thrombocytopen\w*|coagul\w*|hemophilia|haemophilia|warfarin|heparin|fibrinolys\w*|"
+            r"bone\s+marrow|erythropoie\w*|leukocytosis|neutropenia|pancytopenia|carcinoma|sarcoma|metastas\w*|oncogene)\b",
+            re.I,
+        ),
+    ),
+    (
+        "infectious_disease",
+        "Infectious Disease",
+        re.compile(
+            r"\b(staphylococc\w*|streptococc\w*|pseudomonas|escherichia|salmonella|shigella|vibrio|cholera|"
+            r"mycobacteri\w*|clostridium|treponema|syphilis|malaria|plasmodium|leishmania|dengue|"
+            r"hiv|aids|hepatitis\s+[a-e]|herpes|rabies|influenza|candida|aspergillus|antibiotic|penicillin|cephalosporin|vaccine|immunization)\b",
+            re.I,
+        ),
+    ),
+    (
+        "musculoskeletal",
+        "Musculoskeletal",
+        re.compile(
+            r"\b(fracture|dislocation|femur|tibia|fibula|humerus|radius|ulna|clavicle|scapula|pelvis|"
+            r"vertebra\w*|osteoarthritis|rheumatoid|osteomyelitis|osteoporosis|gout|sarcoma|brachial\s+plexus|"
+            r"sciatic|carpal\s+tunnel|meniscus|cruciate|rotator\s+cuff|myopathy|dystrophy)\b",
+            re.I,
+        ),
+    ),
+    (
+        "reproductive_obg",
+        "Reproductive & OBG",
+        re.compile(
+            r"\b(pregnan\w*|placenta\w*|fetal|foetal|uterus|uterine|cervix|cervical|ovar\w*|fallopian|"
+            r"ectopic|preeclampsia|eclampsia|labor|labour|postpartum|amenorrhea|menstrua\w*|endometriosis|"
+            r"pcos|contracepti\w*|testis|testicular|spermatogenesis|prostate|breast\s+cancer|lactation)\b",
+            re.I,
+        ),
+    ),
+    (
+        "dermatology_integument",
+        "Dermatology & Integument",
+        re.compile(
+            r"\b(psoriasis|lichen\s+planus|pemphigus|bullous|eczema|dermatitis|urticaria|vitiligo|"
+            r"melanoma|basal\s+cell|squamous\s+cell|scabies|tinea|leprosy|alopecia|acne|erythema\s+nodosum|stevens[- ]johnson)\b",
+            re.I,
+        ),
+    ),
+    (
+        "eye_ent_head_neck",
+        "Eye, ENT & Head/Neck",
+        re.compile(
+            r"\b(retina\w*|cornea\w*|glaucoma|cataract|uveitis|conjunctiv\w*|optic\s+nerve|strabismus|"
+            r"tympanic|otitis|cochlea\w*|vestibul\w*|larynx|laryngeal|pharynx|tonsil\w*|sinusitis|"
+            r"epistaxis|cholesteatoma|otosclerosis|meniere|vocal\s+cord|parotid|salivary)\b",
+            re.I,
+        ),
+    ),
+]
 
 
 def slugify(text: str, max_len: int = 64) -> str:
@@ -144,22 +305,12 @@ def sha256_hex(text: str) -> str:
 
 
 def compute_mcq_dedup_key(stem: str, options: list[dict[str, str]]) -> str:
-    """High-precision dedup key combining alphanumeric stem + sorted option texts.
-
-    Prevents false deduplication when distinct questions share a generic stem
-    (e.g., 'All of the following are true EXCEPT:') with different options.
-    """
     norm_stem = normalize_alnum(stem)
     norm_opts = sorted(normalize_alnum(o["text"]) for o in options)
-    joined = norm_stem + "||" + "|".join(norm_opts)
-    return sha256_hex(joined)
+    return sha256_hex(norm_stem + "||" + "|".join(norm_opts))
 
 
 def clean_html_preserve_math(text: str) -> tuple[str, bool, bool]:
-    """Strip real HTML tags & unescape entities while preserving medical inequalities (<2, <10%).
-
-    Returns (cleaned_text, was_html_cleaned, had_img_tag).
-    """
     if not text:
         return "", False, False
     had_img = bool(RE_HTML_IMG_TAG.search(text))
@@ -171,9 +322,7 @@ def clean_html_preserve_math(text: str) -> tuple[str, bool, bool]:
         cleaned = RE_HTML_BR.sub("\n", cleaned)
         cleaned = RE_HTML_BLOCK_END.sub("\n", cleaned)
         cleaned = RE_REAL_HTML_TAG.sub("", cleaned)
-    unescaped = html.unescape(cleaned)
-    # Normalize non-breaking spaces and excessive blank lines
-    unescaped = unescaped.replace("\xa0", " ")
+    unescaped = html.unescape(cleaned).replace("\xa0", " ")
     unescaped = re.sub(r"[ \t]+\n", "\n", unescaped)
     unescaped = re.sub(r"\n{3,}", "\n\n", unescaped).strip()
     was_cleaned = has_real_tag or (unescaped != text.strip())
@@ -181,11 +330,6 @@ def clean_html_preserve_math(text: str) -> tuple[str, bool, bool]:
 
 
 def verify_inline_answer(explanation: str, answer_option_id: str | None) -> tuple[str, list[str]]:
-    """Cross-check opening inline `Ans. X` in explanation against `cop`.
-
-    Returns (status, parsed_letters) where status is one of:
-    'unverified', 'inline_verified', 'inline_conflict', 'multi_answer_explanation'.
-    """
     if not explanation or not answer_option_id:
         return "unverified", []
     head = explanation[:140]
@@ -199,7 +343,6 @@ def verify_inline_answer(explanation: str, answer_option_id: str | None) -> tupl
     end_pos = m.end(1)
     if end_pos < len(head) and head[end_pos].isalpha():
         return "unverified", []
-    # Reject English article "A <word>" when unbracketed single 'A' is followed by a lowercase word (except i.e.)
     tail = head[end_pos:].lstrip()
     if raw_match.strip().upper() == "A" and re.match(r"^(?!i\.?e\.?\b)[a-z]{2,}", tail):
         return "unverified", []
@@ -217,8 +360,42 @@ def verify_inline_answer(explanation: str, answer_option_id: str | None) -> tupl
     return "inline_conflict", letters
 
 
+def extract_textbook_refs(explanation: str) -> list[tuple[str, str]]:
+    if not explanation:
+        return []
+    return [(slug, label) for slug, label, pat in TEXTBOOK_PATTERNS if pat.search(explanation)]
+
+
+def extract_exam_mentions(text: str) -> list[tuple[str, str]]:
+    if not text:
+        return []
+    return [(slug, label) for slug, label, pat in EXAM_PATTERNS if pat.search(text)]
+
+
+def extract_organ_systems(stem: str, options_text: str, topic_raw: str, subject_norm: str) -> list[tuple[str, str]]:
+    haystack = f"{stem} {options_text} {topic_raw}"
+    scored: list[tuple[int, str, str]] = []
+    for slug, label, pat in SYSTEM_PATTERNS:
+        hits = len(set(m.lower() for m in pat.findall(haystack)))
+        if hits >= 1:
+            scored.append((hits, slug, label))
+    if not scored:
+        subj_fallback = {
+            "Dermatology": ("dermatology_integument", "Dermatology & Integument"),
+            "Ophthalmology": ("eye_ent_head_neck", "Eye, ENT & Head/Neck"),
+            "ENT": ("eye_ent_head_neck", "Eye, ENT & Head/Neck"),
+            "Psychiatry": ("cns_neuro", "CNS & Neurology"),
+            "OBG": ("reproductive_obg", "Reproductive & OBG"),
+            "Orthopedics": ("musculoskeletal", "Musculoskeletal"),
+        }
+        if subject_norm in subj_fallback:
+            return [subj_fallback[subject_norm]]
+        return []
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [(slug, label) for _, slug, label in scored[:2]]
+
+
 def normalize_subject(raw_subject: str | None) -> tuple[str, bool]:
-    """Return (normalized_subject, is_excluded)."""
     raw = (raw_subject or "").strip()
     key = raw.lower()
     if key in EXCLUDED_SUBJECTS:
@@ -229,7 +406,6 @@ def normalize_subject(raw_subject: str | None) -> tuple[str, bool]:
 
 
 def resolve_answer_option_id(cop: Any, one_indexed: bool = False) -> str | None:
-    """Convert MedMCQA `cop` (0-3 for HF Parquet or 1-4 for legacy CSV) to 'A'..'D'."""
     if cop is None or cop == "" or (isinstance(cop, float) and cop != cop):
         return None
     try:
@@ -241,6 +417,28 @@ def resolve_answer_option_id(cop: Any, one_indexed: bool = False) -> str | None:
     if 0 <= idx < 4:
         return OPTION_IDS[idx]
     return None
+
+
+def compute_quality_tier(
+    *,
+    is_clean: int,
+    choice_type: str,
+    explanation_len: int,
+    answer_verification: str,
+    source_split: str,
+    has_textbook_ref: bool,
+) -> str:
+    if not is_clean:
+        return "excluded"
+    if (
+        choice_type == "single"
+        and explanation_len >= 80
+        and (answer_verification == "inline_verified" or source_split == "validation" or has_textbook_ref)
+    ):
+        return "gold"
+    if choice_type == "single" and explanation_len >= 40:
+        return "silver"
+    return "bronze"
 
 
 @dataclass
@@ -272,6 +470,7 @@ class TaggedQuestion:
     canonical_of: str | None
     answer_verification: str
     is_clean: int
+    quality_tier: str
     quality_flags: list[str]
     html_cleaned: bool
     tags: list[TagSpec] = field(default_factory=list)
@@ -318,14 +517,16 @@ def tag_question(
     dedup_key = compute_mcq_dedup_key(stem, options)
 
     answer_verification, parsed_inline_letters = verify_inline_answer(explanation, answer_option_id)
+    textbook_refs = extract_textbook_refs(explanation)
+    exam_mentions = extract_exam_mentions(f"{stem} {explanation}")
+    organ_systems = extract_organ_systems(stem, all_options_text, topic_raw, subject_norm)
 
     tags: list[TagSpec] = []
     quality_flags: list[str] = []
 
-    def add_tag(ns: str, key: str, label: str, source: str = "rule") -> None:
-        tags.append(TagSpec(namespace=ns, slug=f"{ns}:{slugify(key)}", label=label, tag_source=source))
+    def add_tag(ns: str, key: str, label: str, source: str = "rule", conf: float = 1.0) -> None:
+        tags.append(TagSpec(namespace=ns, slug=f"{ns}:{slugify(key)}", label=label, confidence=conf, tag_source=source))
 
-    # 1. Subject & source metadata tags
     add_tag("subject", subject_norm, subject_norm, source="source")
     split_tag_label = {
         "validation": "NEET PG (Validation)",
@@ -333,11 +534,9 @@ def tag_question(
         "test": "AIIMS PG (Test)",
     }.get(split, split)
     add_tag("source_split", split, split_tag_label, source="source")
-
     if topic_raw:
         add_tag("source_topic", topic_raw, topic_raw, source="source")
 
-    # 2. Format tags
     add_tag("format", f"{choice_type}_choice", f"{choice_type.title()} Choice")
     if RE_CLINICAL_VIGNETTE.search(stem) or stem_word_count >= 35:
         stem_style = "clinical_vignette"
@@ -352,7 +551,6 @@ def tag_question(
         stem_style = "medium_stem"
         add_tag("format", "medium_stem", "Medium Stem")
 
-    # 3. Exam & mistake-intelligence trap tags
     traps: list[str] = []
     if RE_NEGATION.search(stem):
         traps.append("negation")
@@ -367,7 +565,13 @@ def tag_question(
         traps.append("numeric_cutoff")
         add_tag("trap", "numeric_cutoff", "Numeric Cutoff / Dosage / Value")
 
-    # 4. Trust & inline answer verification tags
+    for slug, label in textbook_refs:
+        add_tag("ref", slug, label)
+    for slug, label in exam_mentions:
+        add_tag("exam", slug, label)
+    for slug, label in organ_systems:
+        add_tag("system", slug, label, conf=0.85)
+
     if answer_verification == "inline_verified":
         add_tag("trust", "inline_key_verified", "Inline Explanation Key Matches Answer")
     elif answer_verification == "inline_conflict":
@@ -377,19 +581,15 @@ def tag_question(
         quality_flags.append("multi_answer_in_explanation")
         add_tag("quality", "multi_answer_in_explanation", "Explanation Lists Multiple Correct Options")
 
-    # 5. Quality & hygiene flags
     if is_excluded_subject:
         quality_flags.append("excluded_subject")
         add_tag("quality", "excluded_subject", "Excluded Subject (Non-MBBS/Unknown)")
-
     if answer_option_id is None:
         quality_flags.append("missing_or_invalid_answer")
         add_tag("quality", "missing_or_invalid_answer", "Missing or Invalid Answer Key")
-
     if any(not o["text"] for o in options):
         quality_flags.append("blank_option")
         add_tag("quality", "blank_option", "Contains Blank Option")
-
     if not explanation:
         quality_flags.append("missing_explanation")
         add_tag("quality", "missing_explanation", "Missing Explanation")
@@ -398,19 +598,15 @@ def tag_question(
         add_tag("quality", "short_explanation", "Short Explanation (<40 chars)")
     else:
         add_tag("quality", "has_explanation", "Has Explanation")
-
     if stem_had_img or RE_MISSING_IMAGE.search(stem):
         quality_flags.append("possible_missing_image")
         add_tag("quality", "possible_missing_image", "References Missing Image")
-
     if html_cleaned:
         add_tag("quality", "html_cleaned", "HTML/Entities Cleaned")
-
     if canonical_of is not None:
         quality_flags.append("duplicate_mcq")
         add_tag("quality", "duplicate_mcq", "Near-Duplicate MCQ (Stem + Options)")
 
-    # Blocking flags prevent automatic inclusion in clean Medretica drafts
     blocking_flags = {
         "excluded_subject",
         "missing_or_invalid_answer",
@@ -422,6 +618,16 @@ def tag_question(
     }
     is_clean = 0 if any(f in blocking_flags for f in quality_flags) else 1
 
+    quality_tier = compute_quality_tier(
+        is_clean=is_clean,
+        choice_type=choice_type,
+        explanation_len=len(explanation),
+        answer_verification=answer_verification,
+        source_split=split,
+        has_textbook_ref=bool(textbook_refs),
+    )
+    add_tag("tier", quality_tier, f"Quality Tier: {quality_tier.title()}")
+
     question_id = f"medmcqa-{row_id}"
     provenance_kind = "recalled_pyq" if split in ("validation", "test") else "licensed_pyq"
     provenance = {
@@ -431,14 +637,18 @@ def tag_question(
         "split": split,
         "sourceRowId": row_id,
         "license": "MIT",
+        "textbookRefs": [s for s, _ in textbook_refs],
+        "examMentions": [s for s, _ in exam_mentions],
     }
 
     classification = {
         "subject": subject_norm,
         "sourceSubjectRaw": subject_raw,
         "sourceTopicRaw": topic_raw,
+        "organSystems": [s for s, _ in organ_systems],
         "choiceType": choice_type,
         "stemStyle": stem_style,
+        "qualityTier": quality_tier,
         "tags": [t.slug for t in tags],
     }
 
@@ -451,6 +661,7 @@ def tag_question(
         "htmlCleaned": html_cleaned,
         "dedupKey": dedup_key,
         "canonicalOf": canonical_of,
+        "qualityTier": quality_tier,
         "traps": traps,
         "qualityFlags": quality_flags,
         "isClean": bool(is_clean),
@@ -476,6 +687,7 @@ def tag_question(
         canonical_of=canonical_of,
         answer_verification=answer_verification,
         is_clean=is_clean,
+        quality_tier=quality_tier,
         quality_flags=quality_flags,
         html_cleaned=html_cleaned,
         tags=tags,
